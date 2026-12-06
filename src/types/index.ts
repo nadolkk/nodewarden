@@ -10,6 +10,9 @@ export interface Env {
   HIDE_WEB_VAULT?: string;
   // Prefer R2 when available. Optional to support KV-only deployments.
   ATTACHMENTS?: R2Bucket;
+  // 私有备份桶绑定和云端备份配置。
+  BACKUP_R2?: R2Bucket;
+  BACKUP_R2_BUCKET_NAME?: string;
   // Optional fallback for attachment/send file storage (no credit card required).
   ATTACHMENTS_KV?: KVNamespace;
   JWT_SECRET: string;

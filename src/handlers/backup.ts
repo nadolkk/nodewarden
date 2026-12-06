@@ -377,7 +377,7 @@ export async function executeConfiguredBackup(
         ? 'txt_backup_remote_run_progress_sync_attachments_detail'
         : 'txt_backup_remote_run_progress_sync_attachments_skipped_detail',
     });
-    const remoteSession = createRemoteBackupTransferSession(destination);
+    const remoteSession = createRemoteBackupTransferSession(destination, env.BACKUP_R2);
     if (destination.includeAttachments) {
       await touchLease();
       const remoteAttachmentIndex = await loadRemoteAttachmentIndex(remoteSession);
@@ -444,7 +444,7 @@ export async function executeConfiguredBackup(
         stageTitle: 'txt_backup_remote_run_progress_cleanup_title',
         stageDetail: 'txt_backup_remote_run_progress_cleanup_detail',
       });
-      prunedFileCount = await pruneRemoteBackupArchives(destination, destination.schedule.retentionCount, archive.fileName);
+      prunedFileCount = await pruneRemoteBackupArchives(destination, destination.schedule.retentionCount, archive.fileName, env.BACKUP_R2);
     } catch (error) {
       pruneErrorMessage = error instanceof Error ? error.message : 'Old backup cleanup failed';
     }
@@ -1014,7 +1014,7 @@ export async function handleListAdminRemoteBackups(request: Request, env: Env, a
     const settings = await loadBackupSettings(storage, env, 'UTC');
     const url = new URL(request.url);
     const destination = requireBackupDestination(settings, url.searchParams.get('destinationId') || null);
-    const listing = await listRemoteBackupEntries(destination, url.searchParams.get('path') || '');
+    const listing = await listRemoteBackupEntries(destination, url.searchParams.get('path') || '', env.BACKUP_R2);
     return jsonResponse({
       object: 'backup-remote-browser',
       destinationId: destination.id,
@@ -1044,7 +1044,7 @@ export async function handleDownloadAdminRemoteBackup(request: Request, env: Env
     const settings = await loadBackupSettings(storage, env, 'UTC');
     const path = ensureRemoteRestoreCandidate(String(body.path || ''));
     const destination = requireBackupDestination(settings, body.destinationId || null);
-    const remoteFile = await downloadRemoteBackupFile(destination, path);
+    const remoteFile = await downloadRemoteBackupFile(destination, path, env.BACKUP_R2);
     return new Response(remoteFile.bytes, {
       status: 200,
       headers: {
@@ -1077,7 +1077,7 @@ export async function handleInspectAdminRemoteBackup(request: Request, env: Env,
     const settings = await loadBackupSettings(storage, env, 'UTC');
     const path = ensureRemoteRestoreCandidate(String(body.path || ''));
     const destination = requireBackupDestination(settings, body.destinationId || null);
-    const remoteFile = await downloadRemoteBackupFile(destination, path);
+    const remoteFile = await downloadRemoteBackupFile(destination, path, env.BACKUP_R2);
     const integrity = await inspectBackupArchiveFileNameChecksum(remoteFile.bytes, remoteFile.fileName || path);
     return jsonResponse({
       object: 'backup-remote-integrity',
@@ -1109,7 +1109,7 @@ export async function handleDeleteAdminRemoteBackup(request: Request, env: Env, 
     const settings = await loadBackupSettings(storage, env, 'UTC');
     const path = ensureRemoteRestoreCandidate(String(body.path || ''));
     const destination = requireBackupDestination(settings, body.destinationId || null);
-    await deleteRemoteBackupFile(destination, path);
+    await deleteRemoteBackupFile(destination, path, env.BACKUP_R2);
     await writeAuditLog(storage, actorUser.id, 'admin.backup.remote.delete', 'backup', null, {
       ...getBackupDestinationSummary(destination),
       remotePath: path,

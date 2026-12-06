@@ -30,6 +30,7 @@ const BACKUP_RUNTIME_CONFIG_KEY = 'backup.runtime.v1';
 export const BACKUP_SCHEDULER_WINDOW_MINUTES = 5;
 export const REDACTED_BACKUP_SECRET = '********';
 const MAX_BACKUP_DESTINATIONS = 24;
+export const MANAGED_R2_BACKUP_ID = 'cloudflare-r2-instance-backup';
 
 export type {
   BackupDestinationConfig,
@@ -609,7 +610,10 @@ export function normalizeBackupSettingsInput(
 
   const previousById = mapDestinationsById(previous.destinations);
   const rawDestinations = input.destinations ?? previous.destinations;
-  const destinations = parseDestinations(rawDestinations, previousById, BACKUP_DEFAULT_TIMEZONE);
+  const editableDestinations = Array.isArray(rawDestinations)
+    ? rawDestinations.filter((destination) => !isPlainObject(destination) || destination.id !== MANAGED_R2_BACKUP_ID)
+    : rawDestinations;
+  const destinations = parseDestinations(editableDestinations, previousById, BACKUP_DEFAULT_TIMEZONE);
 
   return {
     destinations,
@@ -647,9 +651,30 @@ export function redactBackupSettingsSecrets(settings: BackupSettings): BackupSet
 
 export async function loadBackupSettings(storage: StorageService, env: Env, fallbackTimezone: string = 'UTC'): Promise<BackupSettings> {
   const raw = await storage.getConfigValue(BACKUP_SETTINGS_CONFIG_KEY);
-  const mergeRuntime = async (settings: BackupSettings): Promise<BackupSettings> => (
-    mergeRuntimeStates(settings, await loadBackupRuntimeStates(storage))
-  );
+  const mergeRuntime = async (settings: BackupSettings): Promise<BackupSettings> => {
+    const destinations = settings.destinations.filter((destination) => destination.id !== MANAGED_R2_BACKUP_ID);
+    if (env.BACKUP_R2 && env.BACKUP_R2_BUCKET_NAME) {
+      const schedule = defaultScheduleConfig('Asia/Shanghai');
+      destinations.unshift({
+        id: MANAGED_R2_BACKUP_ID,
+        name: 'Cloudflare R2',
+        type: 's3',
+        includeAttachments: true,
+        destination: {
+          endpoint: 'https://r2-binding.invalid',
+          bucket: env.BACKUP_R2_BUCKET_NAME,
+          addressingStyle: 'path-style',
+          region: 'auto',
+          accessKeyId: '',
+          secretAccessKey: '',
+          rootPath: 'nodewarden',
+        },
+        schedule: { ...schedule, enabled: true },
+        runtime: normalizeRuntime(null),
+      });
+    }
+    return mergeRuntimeStates({ destinations }, await loadBackupRuntimeStates(storage));
+  };
   if (!raw) {
     const settings = getDefaultBackupSettings(fallbackTimezone);
     await saveBackupSettings(storage, env, settings);
@@ -673,7 +698,8 @@ export async function loadBackupSettings(storage: StorageService, env: Env, fall
 
 export async function saveBackupSettings(storage: StorageService, env: Env, settings: BackupSettings): Promise<void> {
   const users = await storage.getAllUsers();
-  const encrypted = await encryptBackupSettingsEnvelope(serializeBackupSettings(settings), env, users);
+  const persisted = { destinations: settings.destinations.filter((destination) => destination.id !== MANAGED_R2_BACKUP_ID) };
+  const encrypted = await encryptBackupSettingsEnvelope(serializeBackupSettings(persisted), env, users);
   await storage.setConfigValue(BACKUP_SETTINGS_CONFIG_KEY, encrypted);
   await saveBackupRuntimeStates(storage, settings);
 }

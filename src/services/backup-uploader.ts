@@ -3,6 +3,7 @@ import {
   BackupDestinationType,
   S3BackupDestination,
   WebDavBackupDestination,
+  MANAGED_R2_BACKUP_ID,
   normalizeBackupEndpointUrl,
 } from './backup-config';
 
@@ -740,7 +741,85 @@ function resolveConfiguredDestinationAdapter(
   throw new Error('Unsupported backup destination type');
 }
 
-export function createRemoteBackupTransferSession(destination: BackupDestinationRecord): RemoteBackupTransferSession {
+// 备份桶的对象总容量上限（含归档、附件及附件索引）。
+const R2_BACKUP_MAX_BYTES = 2_000_000_000;
+
+function createManagedR2Session(bucket: R2Bucket, rootPath: string): RemoteBackupTransferSession {
+  const objectKey = (path: string) => buildJoinedPath(rootPath, normalizeRelativePath(path));
+  let usedBytes: number | undefined;
+
+  async function putFile(path: string, bytes: Uint8Array, options: RemoteBackupFilePutOptions = {}): Promise<void> {
+    if (usedBytes === undefined) {
+      usedBytes = 0;
+      let cursor: string | undefined;
+      do {
+        const page = await bucket.list({ cursor });
+        usedBytes += page.objects.reduce((sum, object) => sum + object.size, 0);
+        cursor = page.truncated ? page.cursor : undefined;
+      } while (cursor);
+    }
+    const key = objectKey(path);
+    const previous = await bucket.head(key);
+    const nextSize = usedBytes - (previous?.size ?? 0) + bytes.byteLength;
+    if (nextSize > R2_BACKUP_MAX_BYTES) {
+      throw new Error('Cloudflare R2 backup would exceed the 2 GB storage limit');
+    }
+    await bucket.put(key, bytes, { httpMetadata: { contentType: options.contentType } });
+    usedBytes = nextSize;
+  }
+
+  return {
+    provider: 's3',
+    putFile,
+    async uploadArchive(bytes, fileName) {
+      await putFile(fileName, bytes, { contentType: 'application/zip' });
+      return { provider: 's3', remotePath: objectKey(fileName) };
+    },
+    async list(path) {
+      const currentPath = normalizeRelativePath(path);
+      const prefix = `${objectKey(currentPath)}/`;
+      const items: RemoteBackupItem[] = [];
+      let cursor: string | undefined;
+      do {
+        const page = await bucket.list({ prefix, delimiter: '/', cursor });
+        for (const object of page.objects) {
+          items.push({ path: object.key.slice(rootPath.length + 1), name: basename(object.key), isDirectory: false,
+            size: object.size, modifiedAt: object.uploaded.toISOString() });
+        }
+        for (const directory of page.delimitedPrefixes) {
+          items.push({ path: trimSlashes(directory.slice(rootPath.length + 1)), name: basename(directory), isDirectory: true,
+            size: null, modifiedAt: null });
+        }
+        cursor = page.truncated ? page.cursor : undefined;
+      } while (cursor);
+      return { provider: 's3', currentPath, parentPath: parentPath(currentPath), items: sortRemoteItems(items) };
+    },
+    async download(path) {
+      const object = await bucket.get(objectKey(path));
+      if (!object) throw new Error('Cloudflare R2 backup object not found');
+      return { provider: 's3', remotePath: normalizeRelativePath(path), fileName: basename(path),
+        contentType: object.httpMetadata?.contentType || 'application/octet-stream', bytes: new Uint8Array(await object.arrayBuffer()) };
+    },
+    async deleteFile(path) {
+      await bucket.delete(objectKey(path));
+      usedBytes = undefined;
+    },
+    async exists(path) {
+      return !!await bucket.head(objectKey(path));
+    },
+    async stat(path) {
+      const object = await bucket.head(objectKey(path));
+      return object && { provider: 's3', remotePath: normalizeRelativePath(path), size: object.size,
+        modifiedAt: object.uploaded.toISOString() };
+    },
+  };
+}
+
+export function createRemoteBackupTransferSession(destination: BackupDestinationRecord, backupBucket?: R2Bucket): RemoteBackupTransferSession {
+  if (destination.id === MANAGED_R2_BACKUP_ID) {
+    if (!backupBucket) throw new Error('Cloudflare R2 backup binding is missing');
+    return createManagedR2Session(backupBucket, (destination.destination as S3BackupDestination).rootPath);
+  }
   const adapter = resolveConfiguredDestinationAdapter(destination);
   const ensuredDirectories = adapter.provider === 'webdav' ? new Set<string>() : null;
 
@@ -781,17 +860,17 @@ export async function uploadBackupArchive(
   return createRemoteBackupTransferSession(destination).uploadArchive(archive, fileName);
 }
 
-export async function listRemoteBackupEntries(destination: BackupDestinationRecord, relativePath: string): Promise<RemoteBackupListResult> {
-  return createRemoteBackupTransferSession(destination).list(relativePath);
+export async function listRemoteBackupEntries(destination: BackupDestinationRecord, relativePath: string, backupBucket?: R2Bucket): Promise<RemoteBackupListResult> {
+  return createRemoteBackupTransferSession(destination, backupBucket).list(relativePath);
 }
 
-export async function downloadRemoteBackupFile(destination: BackupDestinationRecord, relativePath: string): Promise<RemoteBackupFile> {
-  return createRemoteBackupTransferSession(destination).download(relativePath);
+export async function downloadRemoteBackupFile(destination: BackupDestinationRecord, relativePath: string, backupBucket?: R2Bucket): Promise<RemoteBackupFile> {
+  return createRemoteBackupTransferSession(destination, backupBucket).download(relativePath);
 }
 
-export async function deleteRemoteBackupFile(destination: BackupDestinationRecord, relativePath: string): Promise<void> {
+export async function deleteRemoteBackupFile(destination: BackupDestinationRecord, relativePath: string, backupBucket?: R2Bucket): Promise<void> {
   const normalized = ensureRemoteRestoreCandidate(relativePath);
-  await createRemoteBackupTransferSession(destination).deleteFile(normalized);
+  await createRemoteBackupTransferSession(destination, backupBucket).deleteFile(normalized);
 }
 
 export async function remoteBackupFileExists(destination: BackupDestinationRecord, relativePath: string): Promise<boolean> {
@@ -824,17 +903,18 @@ function compareBackupItemsByRecency(a: RemoteBackupItem, b: RemoteBackupItem, p
 export async function pruneRemoteBackupArchives(
   destination: BackupDestinationRecord,
   retentionCount: number | null,
-  preferredFileName?: string
+  preferredFileName?: string,
+  backupBucket?: R2Bucket,
 ): Promise<number> {
   if (retentionCount === null) return 0;
-  const adapter = resolveConfiguredDestinationAdapter(destination);
-  const listing = await adapter.list(adapter.config, '');
+  const session = createRemoteBackupTransferSession(destination, backupBucket);
+  const listing = await session.list('');
   const backupFiles = listing.items
     .filter((item) => !item.isDirectory && isBackupArchiveName(item.name))
     .sort((a, b) => compareBackupItemsByRecency(a, b, preferredFileName));
   if (backupFiles.length <= retentionCount) return 0;
   for (const item of backupFiles.slice(retentionCount)) {
-    await adapter.deleteFile(adapter.config, item.path);
+    await session.deleteFile(item.path);
   }
   return backupFiles.length - retentionCount;
 }
